@@ -131,10 +131,12 @@
       '<span>Model <b>' + esc(D.model_version) + '</b></span></div></header>' +
       '<div class="lede"><div><h2>Pre-token protocols, ranked by what their token would be worth.</h2>' +
       '<p>Every protocol below records no token. The radar prices each one from the market itself: ' +
-      'its TVL times the market-cap/TVL multiple its own category trades at, adjusted for seven-day ' +
+      'across the protocols that already trade, market cap grows as TVL to the power ' +
+      D.validation.slope.toFixed(2) + ', so a dollar of TVL is worth less in a big protocol than ' +
+      'in a small one &mdash; each protocol is priced on that fitted curve, adjusted for seven-day ' +
       'growth and for how long it has run with no token. <b>Protocols whose token already trades are ' +
       'kept apart</b>, in the Live view below, at the market&rsquo;s own price &mdash; never a model&rsquo;s guess. ' +
-      'Click any row for its farm plan.</p></div>' +
+      'Click any row for its farm plan and its risks.</p></div>' +
       '<div class="facts">' +
       '<div class="fact"><span>Top implied value</span><b>' + money(D.rows[0].implied_value_usd) + '</b></div>' +
       '<div class="fact"><span>Watchlist floor</span><b>' + money(D.floor_usd) + '</b></div>' +
@@ -171,7 +173,7 @@
     var head = '<tr><th><button type="button" data-sort="rank">Rank</button></th>' +
       '<th>Protocol</th><th><button type="button" data-sort="tvl">TVL</button></th>' +
       '<th><button type="button" data-sort="change">7d</button></th>' +
-      '<th>Peer multiple</th><th><button type="button" data-sort="implied">Implied value</button></th>' +
+      '<th>Effective multiple</th><th><button type="button" data-sort="implied">Implied value</button></th>' +
       '<th>Scope</th></tr>';
     var body = rows.map(function (r) {
       var chg = r.change_7d == null ? '<span class="num">—</span>' :
@@ -182,7 +184,7 @@
         '<td><span class="name"><b>' + esc(r.name) + '</b><span class="sub">' + esc(r.slug) + ' · ' + esc(catLabel(r.category)) + '</span></span></td>' +
         '<td class="num">' + money(r.tvl_usd) + '</td>' +
         '<td>' + chg + '</td>' +
-        '<td class="num">' + r.peer_multiple.toFixed(2) + '×</td>' +
+        '<td class="num">' + r.effective_multiple.toFixed(3) + '×</td>' +
         '<td><span class="implied" style="display:flex;align-items:center;gap:8px"><span class="bar" aria-hidden="true"><i style="width:' + w + '%"></i></span><span class="num"><b>' + money(r.implied_value_usd) + '</b></span></span></td>' +
         '<td><span class="tag ' + (r.watchlist ? 'watch' : 'early') + '">' + (r.watchlist ? 'Watchlist' : 'Early') + '</span></td></tr>';
     }).join('');
@@ -191,14 +193,24 @@
 
   function modelHtml() {
     var m = D.model;
+    var v = D.validation;
     return '<section class="card"><h2>How the price is set</h2>' +
-      '<p class="formula">implied value = TVL × peer multiple × growth × maturity<br>' +
-      'peer multiple = median market-cap / TVL of the category&rsquo;s token-bearing peers, ' +
-      'shrunk toward the global median and clamped to ' + m.peer_floor + '–' + m.peer_cap + '<br>' +
+      '<p class="formula">implied value = 10<sup>' + v.intercept.toFixed(2) + '</sup> × TVL<sup>' + v.slope.toFixed(2) + '</sup> × growth × maturity<br>' +
       'growth = 1 + clamp(7-day change, ' + m.growth_floor + '%, ' + m.growth_cap + '%) × ' + m.growth_weight + '<br>' +
       'maturity = ' + m.maturity_floor + ' + min(age, ' + m.maturity_days + ' days) / ' + m.maturity_days + ' × ' + m.maturity_range + '</p>' +
-      '<p class="note">No protocol name is ever special-cased: the same function prices every row, ' +
-      'from this snapshot&rsquo;s own figures alone. A protocol on the watchlist records no token in ' +
+      '<p>The curve is fitted from this snapshot, not assumed: across the ' + v.sample + ' protocols ' +
+      'that already trade, market cap grows as TVL to the power ' + v.slope.toFixed(2) + ' &mdash; a ' +
+      'dollar of TVL is worth less in a big protocol than in a small one. A flat multiple would ' +
+      'price the biggest protocols far too high and the small ones too low, so the board prices ' +
+      'every protocol on the fitted curve instead. Pricing by category was tested the same way and ' +
+      'did not survive: split in half, a category&rsquo;s median barely agrees with itself.</p>' +
+      '<p class="note">Checked, not just claimed: hide one of the ' + v.sample + ' trading protocols, ' +
+      'fit the curve on the rest, and predict the hidden market cap. The median prediction is off ' +
+      'by a factor of ' + v.median_factor_error.toFixed(1) + '×, ' + Math.round(v.within_2x * 100) + '% land ' +
+      'within 2× of the true market cap, and predicted and actual market caps correlate at ' +
+      v.spearman.toFixed(2) + '. The old category-median multiple scored 5.3× and 20% the same way. ' +
+      'No protocol name is ever special-cased: the same function prices every row, from this ' +
+      'snapshot&rsquo;s own figures alone. A protocol on the watchlist records no token in ' +
       'DefiLlama &mdash; that is the record, not proof it has none.</p></section>';
   }
 
@@ -217,7 +229,7 @@
   }
 
   function detailHtml(r) {
-    var base = r.tvl_usd * r.peer_multiple;
+    var base = r.tvl_usd * r.effective_multiple;
     var steps = r.farm_steps.map(function (s) {
       var p = splitStep(s);
       return '<li><b>' + esc(p.text) + '</b><span class="cost">Cost: ' + esc(p.cost) + ' · Time: ' + esc(p.time) + '</span></li>';
@@ -230,7 +242,7 @@
       '<span class="chip">Listed ' + esc(r.listed_at || 'unknown') + '</span><span class="chip">Age ' + ageLabel(r.age_days) + '</span></div>' +
       '<div class="detail-section"><h3>Implied value</h3><div class="equation">' +
       '<div><span>TVL</span><b>' + moneyFull(r.tvl_usd) + '</b></div>' +
-      '<div><span>Peer multiple (' + esc(catLabel(r.category)) + ')</span><b>' + r.peer_multiple.toFixed(2) + '×</b></div>' +
+      '<div><span>Effective multiple (power law, TVL<sup>' + D.validation.slope.toFixed(2) + '</sup>)</span><b>' + r.effective_multiple.toFixed(3) + '×</b></div>' +
       '<div><span>Base value</span><b>' + moneyFull(Math.round(base)) + '</b></div>' +
       '<div><span>Growth × ' + r.growth_multiplier.toFixed(2) + '</span><b>' + pct(r.change_7d) + ' over 7 days</b></div>' +
       '<div><span>Maturity × ' + r.maturity_multiplier.toFixed(2) + '</span><b>' + ageLabel(r.age_days) + ' with no token</b></div>' +

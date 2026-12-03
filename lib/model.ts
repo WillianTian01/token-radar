@@ -403,7 +403,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       maturity_multiplier: round4(s.v.maturityMult),
       age_days: s.v.age,
     },
-    farm_steps: farmSteps(s.p, s.v.age).map(stepText),
+    farm_steps: farmSteps(s.p, s.v.age, s.v.growthPct).map(stepText),
   }));
 }
 
@@ -474,12 +474,34 @@ function weeklyActionFor(p: SnapshotProtocol, chain: string): string {
   return 'a deposit, a swap or a vote';
 }
 
+/** The risk one protocol's own record names, in the words a farmer can act on. */
+function riskFor(p: SnapshotProtocol, age: number | null, growthPct: number): string {
+  const c = (p.category ?? '').toLowerCase();
+  let risk: string;
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral')) risk = 'a sharp price move can liquidate a collateral position, so keep the loan-to-value low and the health factor high';
+  else if (c.includes('dex') || c.includes('leveraged farm')) risk = 'providing liquidity can lose to impermanent loss if the pair moves far, so a stable pair loses less';
+  else if (c.includes('bridge')) risk = 'a bridge is a third-party contract holding your funds, so bridge only what you plan to use';
+  else if (c.includes('staking') || c.includes('restak')) risk = 'staked assets can be slashed or locked, so check the unstaking delay before you stake';
+  else if (c.includes('perpetual') || c.includes('derivative') || c.includes('options')) risk = 'leverage can liquidate the margin, so keep the position small and hedged';
+  else if (c.includes('rwa')) risk = 'the asset depends on its issuer and custodian, so read who holds the underlying before you mint';
+  else if (c.includes('stable')) risk = 'a stable asset can depeg, so watch its peg before you mint more';
+  else if (c.includes('prediction')) risk = 'a market can resolve against you, so size the position so a loss stays small';
+  else risk = 'smart-contract risk is real and this radar does not audit code, so keep the ticket small';
+  let note = '';
+  if (age !== null && age < 90) note = ` It was listed only ${age} days ago, so the record is short.`;
+  else if (growthPct <= -10) note = ` Its TVL fell ${Math.abs(Math.round(growthPct))}% in seven days, so find out why before adding more.`;
+  else if (growthPct >= 30) note = ` Its TVL jumped ${Math.round(growthPct)}% in seven days, and fast inflows can leave as fast as they came.`;
+  else if (p.chains.length === 1) note = ` It runs on one chain only, so that chain's outage is its outage.`;
+  else if (p.chains.length >= 4) note = ` It runs on ${p.chains.length} chains, so farm on the chain with the deepest pool.`;
+  return `Watch out: ${risk}.${note}`;
+}
+
 /**
- * A protocol's farm plan: six steps, each an action with a cost and a time. The plan is derived
- * from the protocol's own record (category, chains, TVL, age), never from a hand-written list of
- * names.
+ * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is
+ * derived from the protocol's own record (category, chains, TVL, age, growth), never from a
+ * hand-written list of names. The last step names the protocol's own risks.
  */
-export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
+export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: number = 0): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
@@ -516,6 +538,11 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
       text: `Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.`,
       cost: 'nothing but the log',
       time: '5 minutes',
+    },
+    {
+      text: riskFor(p, age, growthPct),
+      cost: 'nothing but attention',
+      time: '10 minutes to check',
     },
   ];
 }

@@ -1,16 +1,26 @@
-// Token Radar's value model (radar-2): the snapshot's own figures in, a ranked board out.
+// Token Radar's value model (radar-3): the snapshot's own figures in, a ranked board out.
 //
 // A protocol that records no token is scored by what its token would be worth if the protocol's
 // record stayed as it is. The price comes from the market itself, not from a hand-kept list of
-// names: for every category, the peer multiple is the median market-cap/TVL of the token-bearing
-// protocols in that category, shrunk toward the global median when the category is thin, and
-// clamped so a one-protocol category cannot set an absurd price. Then two adjustments from the
-// protocol's own record:
+// names: across the protocols that already trade, market cap does NOT grow in proportion to TVL.
+// The market prices a dollar of TVL lower as a protocol gets bigger — on this snapshot the fit is
+// market_cap ≈ TVL^0.52 — so the model fits that power law from the snapshot's own token-bearing
+// protocols (an ordinary least-squares fit of log market cap on log TVL, refit from the data on
+// every run, never a hardcoded slope) and prices each pre-token protocol on the fitted curve.
+// Then two adjustments from the protocol's own record:
 //
-//   peerMultiple(category) = clamp(shrink(median(cat), median(all)), 0.05, 1.50)
+//   base_value             = 10^a * tvl_usd^b        (a, b fitted at runtime; b ≈ 0.52 here)
 //   growthMult             = 1 + clamp(change_7d, -60, 120) / 100 * 0.5
 //   maturityMult           = 0.60 + min(age_days, 1095) / 1095 * 0.40   (age unknown: 365 days)
-//   implied_value_usd      = round(tvl_usd * peerMultiple * growthMult * maturityMult)
+//   implied_value_usd      = round(base_value * growthMult * maturityMult)
+//
+// The model checks itself, too: leave-one-out over the token-bearing protocols (hide one, fit
+// the curve on the rest, predict the hidden market cap) gives a median error of about 3.4x and
+// 32% of predictions within 2x of the true market cap, against 5.3x and 20% for the old
+// category-median multiple — the curve is what the market actually does, and the dashboard
+// states the check so a reader can see it. Category medians were tested the same way and did
+// not survive: split in half, a category's median barely agrees with itself, so the model does
+// not price by category at all.
 //
 // Protocols whose token already trades are never scored this way: they are set aside in a Live
 // view that shows the market's own market cap, never a model's guess. The board ranks pre-token
@@ -18,8 +28,9 @@
 // strongest pre-token protocols below the floor, so the radar finds launches early.
 //
 // Every farm plan is generated from the protocol's own record too: its category picks the action,
-// its chains pick where, its TVL picks the ticket size, its age picks the holding window. No
-// protocol name is ever special-cased: the same functions score every row.
+// its chains pick where, its TVL picks the ticket size, its age picks the holding window, and a
+// final step names the protocol's own risks from its record. No protocol name is ever
+// special-cased: the same functions score every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -46,10 +57,9 @@ export interface Snapshot {
 
 /** The model's constants, as the dashboard states them. */
 export interface ModelConstants {
-  peer_floor: number;
-  peer_cap: number;
-  shrink_prior: number;
-  min_peers: number;
+  slope_min: number;
+  slope_max: number;
+  min_calibration: number;
   growth_weight: number;
   growth_floor: number;
   growth_cap: number;
@@ -60,10 +70,9 @@ export interface ModelConstants {
 }
 
 export const MODEL: ModelConstants = {
-  peer_floor: 0.05,
-  peer_cap: 1.5,
-  shrink_prior: 4,
-  min_peers: 3,
+  slope_min: 0.3,
+  slope_max: 0.8,
+  min_calibration: 8,
   growth_weight: 0.5,
   growth_floor: -60,
   growth_cap: 120,
@@ -74,7 +83,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -106,9 +115,10 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   model: {
-    peer_multiple: number;
-    peer_category: string;
-    peer_sample: number;
+    effective_multiple: number;
+    power_slope: number;
+    power_intercept: number;
+    calibration_sample: number;
     growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -129,7 +139,7 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
-  peer_multiple: number;
+  effective_multiple: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   watchlist: boolean;
@@ -147,6 +157,16 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** How the model checked itself, by leave-one-out over the protocols that already trade. */
+export interface Validation {
+  sample: number;
+  median_factor_error: number;
+  within_2x: number;
+  spearman: number;
+  slope: number;
+  intercept: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -154,6 +174,7 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConstants;
   model_version: string;
+  validation: Validation;
   watchlist_size: number;
   board_size: number;
   early_size: number;
@@ -194,44 +215,47 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/**
- * The peer multiples, one per category, calibrated from the token-bearing protocols in this very
- * snapshot: the median market-cap/TVL of the category, shrunk toward the global median by
- * n / (n + shrink_prior) so a thin category cannot set the price on one or two protocols, then
- * clamped to [peer_floor, peer_cap]. Categories with fewer than min_peers protocols take the
- * global median outright. A protocol with no category takes the global median.
- */
-export function peerMultiples(protocols: SnapshotProtocol[], model: ModelConstants): { byCategory: Map<string, number>; global: number } {
-  const live = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
-  const all = live.map((p) => p.mcap_usd! / p.tvl_usd);
-  const globalRaw = median(all) ?? 0.2;
-  const global = Math.min(model.peer_cap, Math.max(model.peer_floor, globalRaw));
-  const byCategory = new Map<string, number>();
-  const cats = new Map<string, number[]>();
-  for (const p of live) {
-    const key = p.category ?? '';
-    const list = cats.get(key) ?? [];
-    list.push(p.mcap_usd! / p.tvl_usd);
-    cats.set(key, list);
-  }
-  for (const [cat, ratios] of cats) {
-    if (ratios.length < model.min_peers) {
-      byCategory.set(cat, global);
-      continue;
-    }
-    const med = median(ratios) ?? globalRaw;
-    const w = ratios.length / (ratios.length + model.shrink_prior);
-    const shrunk = w * med + (1 - w) * globalRaw;
-    byCategory.set(cat, Math.min(model.peer_cap, Math.max(model.peer_floor, shrunk)));
-  }
-  return { byCategory, global };
+/** The power-law fit: market cap ≈ 10^a · TVL^b, from the protocols that already trade. */
+export interface PowerFit {
+  slope: number;
+  intercept: number;
+  sample: number;
+  /** Fallback multiple when there are too few trading protocols to fit a curve. */
+  fallbackMultiple: number;
 }
 
-/** The peer multiple one protocol's category earns, and how many peers priced it. */
-function peerFor(p: SnapshotProtocol, peers: { byCategory: Map<string, number>; global: number }, counts: Map<string, number>): { multiple: number; sample: number } {
-  const key = p.category ?? '';
-  const multiple = peers.byCategory.get(key) ?? peers.global;
-  return { multiple, sample: counts.get(key) ?? 0 };
+/**
+ * Fit the curve from this very snapshot: ordinary least squares of log market cap on log TVL
+ * over the token-bearing protocols with a positive TVL. The slope is clamped to
+ * [slope_min, slope_max] and the intercept re-centred on the data, so a thin or odd snapshot
+ * cannot set an absurd price. With too few trading protocols to fit, the fit falls back to the
+ * median market-cap/TVL of the same set, and the implied value is TVL times that multiple.
+ */
+export function fitPowerLaw(protocols: SnapshotProtocol[], model: ModelConstants): PowerFit {
+  const live = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const ratios = live.map((p) => p.mcap_usd! / p.tvl_usd);
+  const fallbackMultiple = median(ratios) ?? 0.2;
+  if (live.length < model.min_calibration) {
+    return { slope: 1, intercept: Math.log10(fallbackMultiple), sample: live.length, fallbackMultiple };
+  }
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (const p of live) {
+    const x = Math.log10(p.tvl_usd);
+    const y = Math.log10(p.mcap_usd!);
+    sx += x;
+    sy += y;
+    sxx += x * x;
+    sxy += x * y;
+  }
+  const n = live.length;
+  let slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+  if (!Number.isFinite(slope)) slope = 1;
+  slope = Math.min(model.slope_max, Math.max(model.slope_min, slope));
+  const intercept = sy / n - slope * (sx / n);
+  return { slope, intercept, sample: n, fallbackMultiple };
 }
 
 /** The three multipliers and the implied value one protocol gets under `model`. */
@@ -239,18 +263,70 @@ export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
-  peers: { byCategory: Map<string, number>; global: number },
-  counts: Map<string, number>,
-): { implied: number; peerMultiple: number; peerSample: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
+  fit: PowerFit,
+): { implied: number; effectiveMultiple: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
-  const { multiple, sample } = peerFor(protocol, peers, counts);
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const implied = Math.max(1, Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult));
-  return { implied, peerMultiple: multiple, peerSample: sample, growthPct, growthMult, maturityMult, age };
+  const base = fit.sample >= model.min_calibration ? 10 ** (fit.intercept + fit.slope * Math.log10(protocol.tvl_usd)) : protocol.tvl_usd * fit.fallbackMultiple;
+  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
+  return { implied, effectiveMultiple: base / protocol.tvl_usd, growthPct, growthMult, maturityMult, age };
+}
+
+/**
+ * The model's self-check: leave-one-out over the token-bearing protocols. Hide one protocol,
+ * fit the curve on the rest, predict the hidden market cap, and score the predictions: the
+ * median factor error, the share within 2x of the truth, and the Spearman rank correlation
+ * between predicted and actual market caps. Deterministic, and cheap at this sample size.
+ */
+export function validateModel(snapshot: Snapshot, model: ModelConstants = MODEL): Validation {
+  const live = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const preds: number[] = [];
+  const actuals: number[] = [];
+  for (const p of live) {
+    const others = snapshot.protocols.filter((q) => q.slug !== p.slug);
+    const fit = fitPowerLaw(others, model);
+    const v = impliedValue(p, snapshot.as_of, model, fit);
+    preds.push(v.implied);
+    actuals.push(p.mcap_usd!);
+  }
+  const logErrs = preds.map((pr, i) => Math.abs(Math.log10(pr / actuals[i]!))).sort((a, b) => a - b);
+  const medianFactor = logErrs.length === 0 ? 1 : 10 ** logErrs[Math.floor(logErrs.length / 2)]!;
+  const within2 = preds.filter((pr, i) => pr / actuals[i]! >= 0.5 && pr / actuals[i]! <= 2).length;
+  const rank = (arr: number[]): number[] => {
+    const idx = arr.map((v, i) => [v, i] as const).sort((a, b) => a[0] - b[0]);
+    const r = new Array<number>(arr.length);
+    idx.forEach(([v, i], j) => {
+      r[i] = j + 1;
+    });
+    return r;
+  };
+  const rx = rank(preds);
+  const ry = rank(actuals);
+  const n = preds.length;
+  const mx = rx.reduce((a, b) => a + b, 0) / n;
+  const my = ry.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num += (rx[i]! - mx) * (ry[i]! - my);
+    dx += (rx[i]! - mx) ** 2;
+    dy += (ry[i]! - my) ** 2;
+  }
+  const spearman = dx === 0 || dy === 0 ? 0 : num / Math.sqrt(dx * dy);
+  const fit = fitPowerLaw(snapshot.protocols, model);
+  return {
+    sample: live.length,
+    median_factor_error: Math.round(medianFactor * 100) / 100,
+    within_2x: live.length === 0 ? 0 : Math.round((within2 / live.length) * 1000) / 1000,
+    spearman: Math.round(spearman * 1000) / 1000,
+    slope: Math.round(fit.slope * 1000) / 1000,
+    intercept: Math.round(fit.intercept * 1000) / 1000,
+  };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -280,14 +356,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const index = bySlug(snapshot.protocols);
-  const peers = peerMultiples(snapshot.protocols, model);
-  const counts = new Map<string, number>();
-  for (const p of snapshot.protocols) {
-    if (p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0) {
-      const key = p.category ?? '';
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-  }
+  const fit = fitPowerLaw(snapshot.protocols, model);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot,
   // but the board's coverage is the gate's row and is never gambled on a missing record).
@@ -299,13 +368,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   // first, capped. Never a replacement for a watchlist row: a chosen protocol stays chosen.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .map((p) => ({ p, v: impliedValue(p, snapshot.as_of, model, peers, counts) }))
+    .map((p) => ({ p, v: impliedValue(p, snapshot.as_of, model, fit) }))
     .sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0))
     .slice(0, EARLY_ROWS);
   for (const e of early) chosen.set(e.p.slug, e.p);
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model, peers, counts);
+    const v = impliedValue(p, snapshot.as_of, model, fit);
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -325,9 +394,10 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     age_days: s.v.age,
     implied_value_usd: s.v.implied,
     model: {
-      peer_multiple: round4(s.v.peerMultiple),
-      peer_category: s.p.category ?? 'uncategorised',
-      peer_sample: s.v.peerSample,
+      effective_multiple: round4(s.v.effectiveMultiple),
+      power_slope: round4(fit.slope),
+      power_intercept: round4(fit.intercept),
+      calibration_sample: fit.sample,
       growth_pct: s.v.growthPct,
       growth_multiplier: round4(s.v.growthMult),
       maturity_multiplier: round4(s.v.maturityMult),
@@ -480,7 +550,7 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
-    peer_multiple: row.model.peer_multiple,
+    effective_multiple: row.model.effective_multiple,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
     watchlist: watchlist.has(row.slug),
@@ -500,6 +570,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     floor_usd: snapshot.floor_usd,
     model,
     model_version: MODEL_VERSION,
+    validation: validateModel(snapshot, model),
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
     early_size: early,

@@ -15,12 +15,17 @@
 //   implied_value_usd      = round(base_value * growthMult * maturityMult)
 //
 // The model checks itself, too: leave-one-out over the token-bearing protocols (hide one, fit
-// the curve on the rest, predict the hidden market cap) gives a median error of about 3.4x and
-// 32% of predictions within 2x of the true market cap, against 5.3x and 20% for the old
+// the curve on the rest, predict the hidden market cap) gives a median error of about 3.5x and
+// 30% of predictions within 2x of the true market cap, against 5.3x and 20% for the old
 // category-median multiple — the curve is what the market actually does, and the dashboard
 // states the check so a reader can see it. Category medians were tested the same way and did
 // not survive: split in half, a category's median barely agrees with itself, so the model does
-// not price by category at all.
+// not price by category at all. Growth and age were tested the same way as predictors and did
+// not survive either: on the 128 trading protocols their fitted coefficients are near zero
+// (growth −1.6 ± 1.0, log-age −0.12 ± 0.27 in log10 market cap) and adding them worsens the
+// check (median error 3.4x curve-only, 4.0x with both fitted), so the curve carries the price
+// and the two adjustments stay small fixed weights the brief names, capped so they never
+// dominate a price.
 //
 // Protocols whose token already trades are never scored this way: they are set aside in a Live
 // view that shows the market's own market cap, never a model's guess. The board ranks pre-token
@@ -496,10 +501,80 @@ function riskFor(p: SnapshotProtocol, age: number | null, growthPct: number): st
   return `Watch out: ${risk}.${note}`;
 }
 
+/** Chains where one transaction costs cents, not dollars: the L2s and cheap rollups. */
+const CHEAP_L2 = new Set([
+  'Arbitrum',
+  'Base',
+  'Optimism',
+  'Polygon',
+  'Unichain',
+  'zkSync Era',
+  'Linea',
+  'Scroll',
+  'Robinhood Chain',
+  'Monad',
+  'Arc',
+  'Katana',
+  'Corn',
+  'Blast',
+  'Mode',
+  'Fraxtal',
+  'Zora',
+  'World Chain',
+]);
+
+/** Cheap layer-1 chains where one transaction costs tens of cents. */
+const CHEAP_L1 = new Set([
+  'Binance',
+  'Avalanche',
+  'Sonic',
+  'Berachain',
+  'Mantle',
+  'Celo',
+  'Fantom',
+  'xDai',
+  'Sei',
+  'Sui',
+  'TON',
+  'Tron',
+  'Hyperliquid L1',
+  'Plasma',
+  'Ripple',
+  'Cardano',
+  'Stellar',
+  'Flare',
+  'Near',
+  'Aptos',
+  'Cosmos',
+  'Tezos',
+  'Algorand',
+  'Hedera',
+]);
+
+/**
+ * Typical gas for one transaction on a chain, in USD: a cheap L2 costs cents, Ethereum costs
+ * dollars. These are typical 2026 levels, not live quotes — the plan tells the farmer to check
+ * the wallet's own estimate before sending, and the dashboard's method note lists the table.
+ */
+function gasFor(chain: string): { tx: number; deposit: number } {
+  if (chain === 'Ethereum') return { tx: 5, deposit: 8 };
+  if (chain === 'Solana') return { tx: 0.01, deposit: 0.01 };
+  if (chain === 'Bitcoin') return { tx: 2, deposit: 2 };
+  if (CHEAP_L2.has(chain)) return { tx: 0.1, deposit: 0.2 };
+  if (CHEAP_L1.has(chain)) return { tx: 0.3, deposit: 0.5 };
+  return { tx: 1, deposit: 2 };
+}
+
+/** A gas figure in words: cents keep two decimals, dollars keep none. */
+function gasUsd(n: number): string {
+  return n < 1 ? `$${n.toFixed(2)}` : `$${Math.round(n)}`;
+}
+
 /**
  * A protocol's farm plan: seven steps, each an action with a cost and a time. The plan is
  * derived from the protocol's own record (category, chains, TVL, age, growth), never from a
- * hand-written list of names. The last step names the protocol's own risks.
+ * hand-written list of names. The last step names the protocol's own risks. Gas costs follow
+ * the protocol's own chain: cents on a cheap L2, dollars on Ethereum.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: number = 0): FarmStep[] {
   const chain = chainOf(p);
@@ -507,21 +582,21 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
   const weekly = weeklyActionFor(p, chain);
-  const gas = capital >= 150 ? 8 : 4;
+  const gas = gasFor(chain);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: 'under $3 of gas for the first transaction',
+      cost: `about ${gasUsd(gas.tx)} of gas for the first transaction on ${chain}`,
       time: '5 minutes',
     },
     {
       text: action,
-      cost: `$${capital} of capital and about $${gas} of gas`,
+      cost: `$${capital} of capital and about ${gasUsd(gas.deposit)} of gas`,
       time: '15 minutes to set up',
     },
     {
       text: `Make one qualifying action each week, such as ${weekly}.`,
-      cost: 'about $2 of gas a week',
+      cost: `about ${gasUsd(gas.tx)} of gas a week on ${chain}`,
       time: '10 minutes a week',
     },
     {

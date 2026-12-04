@@ -206,9 +206,13 @@
       'did not survive: split in half, a category&rsquo;s median barely agrees with itself.</p>' +
       '<p class="note">Checked, not just claimed: hide one of the ' + v.sample + ' trading protocols, ' +
       'fit the curve on the rest, and predict the hidden market cap. The median prediction is off ' +
-      'by a factor of ' + v.median_factor_error.toFixed(1) + '×, ' + Math.round(v.within_2x * 100) + '% land ' +
+      'by a factor of ' + v.median_factor_error.toFixed(1) + '×, ' + (v.within_2x * 100).toFixed(1) + '% land ' +
       'within 2× of the true market cap, and predicted and actual market caps correlate at ' +
       v.spearman.toFixed(2) + '. The old category-median multiple scored 5.3× and 20% the same way. ' +
+      'Growth and age were tested as predictors on the same protocols and did not survive: their ' +
+      'fitted coefficients are near zero and adding them fitted worsens the check, so the curve ' +
+      'carries the price and the two adjustments are small fixed weights the brief names, capped ' +
+      'so they never dominate a price. ' +
       'No protocol name is ever special-cased: the same function prices every row, from this ' +
       'snapshot&rsquo;s own figures alone. A protocol on the watchlist records no token in ' +
       'DefiLlama &mdash; that is the record, not proof it has none.</p></section>';
@@ -238,7 +242,8 @@
       '<div class="detail-head"><div><span class="tag ' + (r.watchlist ? 'watch' : 'early') + '">' + (r.watchlist ? 'Watchlist' : 'Early find') + ' · Rank #' + r.rank + '</span>' +
       '<h2>' + esc(r.name) + '</h2><p class="sub">' + esc(r.slug) + ' · ' + esc(catLabel(r.category)) + '</p></div>' +
       '<button class="close" type="button" id="close-detail" aria-label="Close detail">✕</button></div>' +
-      '<div class="chips">' + r.chains.map(function (c) { return '<span class="chip">' + esc(c) + '</span>'; }).join('') +
+      '<div class="chips">' + r.chains.slice(0, 6).map(function (c) { return '<span class="chip">' + esc(c) + '</span>'; }).join('') +
+      (r.chains.length > 6 ? '<span class="chip">+' + (r.chains.length - 6) + ' more</span>' : '') +
       '<span class="chip">Listed ' + esc(r.listed_at || 'unknown') + '</span><span class="chip">Age ' + ageLabel(r.age_days) + '</span></div>' +
       '<div class="detail-section"><h3>Implied value</h3><div class="equation">' +
       '<div><span>TVL</span><b>' + moneyFull(r.tvl_usd) + '</b></div>' +
@@ -247,8 +252,7 @@
       '<div><span>Growth × ' + r.growth_multiplier.toFixed(2) + '</span><b>' + pct(r.change_7d) + ' over 7 days</b></div>' +
       '<div><span>Maturity × ' + r.maturity_multiplier.toFixed(2) + '</span><b>' + ageLabel(r.age_days) + ' with no token</b></div>' +
       '<div class="total"><span>Implied value</span><b>' + moneyFull(r.implied_value_usd) + '</b></div>' +
-      '</div><p style="margin-top:12px">The entry&rsquo;s own claim, from this snapshot&rsquo;s figures alone. ' +
-      'It is not a prediction that a token is issued, or when.</p></div>' +
+      '</div><p style="margin-top:8px">The entry&rsquo;s own claim, from this snapshot&rsquo;s figures alone.</p></div>' +
       '<div class="detail-section"><h3>How to farm it</h3><ol class="steps">' + steps + '</ol></div>' +
       '</aside>';
   }

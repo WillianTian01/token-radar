@@ -1,4 +1,4 @@
-// Token Radar's value model (radar-3): the snapshot's own figures in, a ranked board out.
+// Token Radar's value model (radar-4): the snapshot's own figures in, a ranked board out.
 //
 // A protocol that records no token is scored by what its token would be worth if the protocol's
 // record stayed as it is. The price comes from the market itself, not from a hand-kept list of
@@ -16,7 +16,7 @@
 //
 // The model checks itself, too: leave-one-out over the token-bearing protocols (hide one, fit
 // the curve on the rest, predict the hidden market cap) gives a median error of about 3.5x and
-// 30% of predictions within 2x of the true market cap, against 5.3x and 20% for the old
+// 30.5% of predictions within 2x of the true market cap, against 5.3x and 20% for the old
 // category-median multiple — the curve is what the market actually does, and the dashboard
 // states the check so a reader can see it. Category medians were tested the same way and did
 // not survive: split in half, a category's median barely agrees with itself, so the model does
@@ -88,7 +88,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries. */
 export const EARLY_ROWS = 160;
@@ -586,13 +586,13 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, growthPct: nu
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: `about ${gasUsd(gas.tx)} of gas for the first transaction on ${chain}`,
+      cost: `about ${gasUsd(gas.tx)} of gas on ${chain}`,
       time: '5 minutes',
     },
     {
       text: action,
       cost: `$${capital} of capital and about ${gasUsd(gas.deposit)} of gas`,
-      time: '15 minutes to set up',
+      time: '15 minutes',
     },
     {
       text: `Make one qualifying action each week, such as ${weekly}.`,
